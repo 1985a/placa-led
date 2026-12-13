@@ -1,0 +1,289 @@
+#!/usr/bin/python3 -I
+"""placa-efectos: efectos del LED integrado de la placa MSI B350 Gaming Plus.
+
+Modo elegido en /etc/placa-rgb/modo (lo escribe `placa-led`, sin root):
+  temperatura  fijo / respirar / parpadeo según la temperatura del CPU (por omisión)
+  fijo, respirar, apagado, parpadeo, parpadeo-medio, parpadeo-lento
+  destello, doble, aleatorio   los de GAMING APP de MSI (Flashing, DoubleFlashing,
+                               Random), hechos igual que MSI: encendiendo y apagando
+                               el LED por programa (MBAPI_x86.dll, SetFlashingMode y
+                               SetDualBlinkingMode: 100 ms encendido, 100/200 ms apagado).
+
+El LED integrado de la MSI B350 Gaming Plus es rojo; el chip (Nuvoton NCT6795D)
+solo le controla el efecto. Registro 0xE4 del banco lógico 0x12, formato p bbb:
+p = respiración, bbb = parpadeo (000 fijo, 001 apagado, 010 el más rápido).
+
+Necesita CAP_SYS_RAWIO y acceso a /dev/port (lo da el servicio systemd).
+NUNCA sale del modo de configuración del chip (0xAA): el controlador MSI-RGB de
+OpenRGB entra una sola vez al detectar y dejaría de funcionar.
+"""
+import glob
+import os
+import random
+import signal
+import sys
+import time
+
+SIO = 0x4E                  # puerto índice; datos en SIO + 1
+LDN_RGB, LDN_GPIO = 0x12, 0x09
+REG_EFECTO, REG_PULSO = 0xE4, 0x2C
+INTERVALO = 2.0             # segundos entre lecturas
+SUAVIZADO = 0.35            # peso de la lectura nueva (media exponencial)
+HISTERESIS = 2.0            # °C que hay que bajar para volver al efecto anterior
+
+# (desde °C, nombre, bits p bbb). Ordenados de menor a mayor.
+EFECTOS = [
+    (None, "fijo",      0b0000),
+    (60.0, "respirar",  0b1000),
+    (75.0, "parpadeo",  0b0010),
+]
+
+LOGDIR = "/etc/openrgb/logs"
+ARCHIVO_MODO = "/etc/placa-rgb/modo"
+
+FIJO, APAGADO, RESPIRAR = 0b0000, 0b0001, 0b1000
+# Parpadeo por hardware: bbb de 010 (rápido) a 111 (lento).
+PARPADEO = {"parpadeo": 0b0010, "parpadeo-medio": 0b0100, "parpadeo-lento": 0b0111}
+# Como MSI: (bits, segundos). Periodo total elegido aquí: ~1 s y ~1.2 s.
+DESTELLO = [(FIJO, 0.1), (APAGADO, 0.9)]
+DOBLE = [(FIJO, 0.1), (APAGADO, 0.2), (FIJO, 0.1), (APAGADO, 0.8)]
+ALEATORIO_CADA = 10.0       # segundos con cada efecto en modo aleatorio
+MODOS = ("temperatura", "fijo", "respirar", "apagado", *PARPADEO,
+         "destello", "doble", "aleatorio")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+# --------------------------------------------------------------- chip
+
+class Chip:
+    def __init__(self):
+        self.fd = os.open("/dev/port", os.O_RDWR | os.O_CLOEXEC)
+
+    def _out(self, puerto, valor):
+        os.pwrite(self.fd, bytes([valor]), puerto)
+
+    def _in(self, puerto):
+        return os.pread(self.fd, 1, puerto)[0]
+
+    def _entrar(self):
+        self._out(SIO, 0x87)
+        self._out(SIO, 0x87)
+
+    def leer(self, ldn, reg):
+        self._entrar()
+        self._out(SIO, 0x07); self._out(SIO + 1, ldn)
+        self._out(SIO, reg)
+        return self._in(SIO + 1)
+
+    def escribir(self, ldn, reg, valor):
+        self._entrar()
+        self._out(SIO, 0x07); self._out(SIO + 1, ldn)
+        self._out(SIO, reg); self._out(SIO + 1, valor)
+
+    def identificar(self):
+        self._entrar()
+        self._out(SIO, 0x20); msb = self._in(SIO + 1)
+        self._out(SIO, 0x21); lsb = self._in(SIO + 1)
+        return msb << 8 | lsb
+
+
+# --------------------------------------------------------------- temperatura
+
+def buscar_sensor():
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        try:
+            nombre = open(os.path.join(hw, "name")).read().strip()
+        except OSError:
+            continue
+        if nombre not in ("zenpower", "k10temp"):
+            continue
+        for etiqueta in sorted(glob.glob(os.path.join(hw, "temp*_label"))):
+            if open(etiqueta).read().strip() in ("Tdie", "Tctl"):
+                return etiqueta.replace("_label", "_input")
+    return None
+
+
+def leer_temp(ruta):
+    with open(ruta) as f:
+        return int(f.read()) / 1000.0
+
+
+def elegir(t, actual):
+    """Índice del efecto para t, con histéresis al bajar."""
+    nuevo = 0
+    for i, (desde, _, _) in enumerate(EFECTOS):
+        if desde is not None and t >= desde:
+            nuevo = i
+    if actual is not None and nuevo < actual:
+        # Solo bajar si se cruzó el umbral actual con margen.
+        desde_actual = EFECTOS[actual][0]
+        if t > desde_actual - HISTERESIS:
+            return actual
+    return nuevo
+
+
+# --------------------------------------------------------------- OpenRGB
+
+def esperar_openrgb(limite=90):
+    """Si OpenRGB está corriendo, esperar a que termine su detección de esta ejecución."""
+    if os.system("systemctl is-active --quiet openrgb.service") != 0:
+        return True
+    salida = os.popen("systemctl show -p ExecMainStartTimestamp --timestamp=unix "
+                      "--value openrgb.service").read().strip()      # "@1797168144"
+    try:
+        arranque = int(salida.lstrip("@"))
+    except ValueError:
+        return False
+    fin = time.monotonic() + limite
+    while time.monotonic() < fin:
+        for ruta in sorted(glob.glob(os.path.join(LOGDIR, "OpenRGB_*.log")), reverse=True):
+            # Nombre: OpenRGB_AAAAMMDD_HHMMSS.log, hora local de arranque del servidor.
+            try:
+                sello = time.mktime(time.strptime(os.path.basename(ruta)[8:23], "%Y%m%d_%H%M%S"))
+            except ValueError:
+                continue
+            if sello >= arranque - 2:                 # log de esta ejecución
+                with open(ruta, errors="replace") as f:
+                    if "Detection completed" in f.read():
+                        return True
+            break                                     # solo mirar el más reciente
+        time.sleep(0.5)
+    return False
+
+
+# --------------------------------------------------------------- modos
+
+def leer_modo():
+    try:
+        with open(ARCHIVO_MODO) as f:
+            modo = f.read(64).strip().lower()
+    except OSError:
+        return "temperatura"
+    if modo not in MODOS:
+        log(f"modo desconocido {modo!r} en {ARCHIVO_MODO}; uso temperatura")
+        return "temperatura"
+    return modo
+
+
+def pasos_temperatura(sensor):
+    """Genera (bits, segundos, nombre) según la temperatura, con suavizado e histéresis."""
+    media = leer_temp(sensor)
+    actual = None
+    while True:
+        media += SUAVIZADO * (leer_temp(sensor) - media)
+        nuevo = elegir(media, actual)
+        _, nombre, bits = EFECTOS[nuevo]
+        if nuevo != actual:
+            log(f"{media:.1f} °C -> {nombre}")
+        actual = nuevo
+        yield bits, INTERVALO, True
+
+
+def pasos(modo, sensor):
+    """Genera (bits, segundos, vigilar). vigilar: avisar si otro programa cambia 0xE4."""
+    if modo == "temperatura":
+        yield from pasos_temperatura(sensor)
+    elif modo in ("destello", "doble"):
+        patron = DESTELLO if modo == "destello" else DOBLE
+        while True:
+            for bits, seg in patron:
+                yield bits, seg, False
+    elif modo == "aleatorio":
+        opciones = ["fijo", "respirar", *PARPADEO, "destello", "doble"]
+        anterior = None
+        while True:
+            elegido = random.choice([o for o in opciones if o != anterior])
+            anterior = elegido
+            log(f"aleatorio -> {elegido}")
+            fin = time.monotonic() + ALEATORIO_CADA
+            for bits, seg, _ in pasos(elegido, sensor):
+                yield bits, min(seg, max(0.0, fin - time.monotonic())), False
+                if time.monotonic() >= fin:
+                    break
+    else:
+        bits = {"fijo": FIJO, "respirar": RESPIRAR, "apagado": APAGADO, **PARPADEO}[modo]
+        while True:
+            yield bits, INTERVALO, True
+
+
+# --------------------------------------------------------------- bucle
+
+def aplicar(chip, bits, vigilar, sin_cambio):
+    e4 = chip.leer(LDN_RGB, REG_EFECTO)
+    deseado = (e4 & 0xF0) | bits          # conservar bits altos desconocidos
+    if e4 == deseado:
+        return
+    if vigilar and sin_cambio:
+        log(f"0xE4 cambió por fuera a {e4:02x} (¿suspensión/OpenRGB?); restaurando")
+    chip.escribir(LDN_RGB, REG_EFECTO, deseado)
+    comprobado = chip.leer(LDN_RGB, REG_EFECTO)
+    if comprobado != deseado:
+        log(f"0xE4 quedó en {comprobado:02x}, se esperaba {deseado:02x}")
+
+
+def sello_modo():
+    try:
+        st = os.stat(ARCHIVO_MODO)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+    sensor = buscar_sensor()
+    if not sensor:
+        log("no encuentro el sensor de temperatura del CPU (zenpower/k10temp)")
+        return 1
+
+    if not esperar_openrgb():
+        log("OpenRGB no terminó la detección; no toco el chip")
+        return 1
+
+    try:
+        with open("/sys/class/dmi/id/board_vendor") as f:
+            fabricante = f.read().strip()
+    except OSError:
+        fabricante = ""
+    if "Micro-Star" not in fabricante:
+        log(f"la placa no es MSI ({fabricante or 'desconocida'}); no toco el chip")
+        return 1
+
+    chip = Chip()
+    ident = chip.identificar()
+    if ident & 0xFFF0 != 0xD350:
+        log(f"el chip es {ident:04x}, no NCT6795D; no toco nada")
+        return 1
+
+    # Sin este bit la respiración no funciona (igual que OpenRGB y msi-rgb).
+    v = chip.leer(LDN_GPIO, REG_PULSO)
+    if not v & 0x10:
+        chip.escribir(LDN_GPIO, REG_PULSO, v | 0x10)
+
+    log(f"sensor: {sensor}; umbrales: " +
+        ", ".join(f"{n} desde {d if d is not None else '-'} °C" for d, n, _ in EFECTOS))
+
+    while True:
+        sello = sello_modo()
+        modo = leer_modo()
+        log(f"modo: {modo}")
+        ultimo_bits = None
+        for bits, seg, vigilar in pasos(modo, sensor):
+            aplicar(chip, bits, vigilar, bits == ultimo_bits)
+            ultimo_bits = bits
+            # Dormir en tramos cortos para responder rápido a un cambio de modo.
+            fin = time.monotonic() + seg
+            while (resta := fin - time.monotonic()) > 0:
+                time.sleep(min(resta, 0.5))
+                if sello_modo() != sello:
+                    break
+            if sello_modo() != sello:
+                break
+
+
+if __name__ == "__main__":
+    sys.exit(main())

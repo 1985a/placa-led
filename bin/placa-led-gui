@@ -1,0 +1,258 @@
+#!/usr/bin/python3 -I
+"""LED de la placa: interfaz gráfica de placa-led.
+
+No toca el hardware: solo elige el modo con `placa-led`. Lo aplica el servicio
+placa-efectos, que convive con OpenRGB (nunca saca al chip del modo de
+configuración que OpenRGB necesita).
+"""
+import glob
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "xyz.planetzebes.PlacaLed"
+ARCHIVO_MODO = "/etc/placa-rgb/modo"
+# placa-led junto a este programa o, si no, en el PATH.
+PLACA_LED = next((r for r in (os.path.join(os.path.dirname(os.path.realpath(__file__)), "placa-led"),
+                              shutil.which("placa-led")) if r and os.access(r, os.X_OK)), "placa-led")
+
+# Texto e icono de cada modo en la ventana. El orden y la lista vienen de placa-led.
+PRESENTACION = {
+    "temperatura":    ("Según la temperatura", "Fijo en reposo, respira con 60 °C y parpadea con 75 °C",
+                       "temperature-normal-symbolic"),
+    "fijo":           ("Fijo", "Siempre encendido", "weather-clear-symbolic"),
+    "respirar":       ("Respiración", "Se enciende y apaga suavemente", "weather-few-clouds-symbolic"),
+    "parpadeo":       ("Parpadeo rápido", "Lo hace el chip de la placa", "media-seek-forward-symbolic"),
+    "parpadeo-medio": ("Parpadeo medio", "Lo hace el chip de la placa", "media-playback-start-symbolic"),
+    "parpadeo-lento": ("Parpadeo lento", "Lo hace el chip de la placa", "media-seek-backward-symbolic"),
+    "destello":       ("Destello", "Un destello por segundo (como GAMING APP)", "starred-symbolic"),
+    "doble":          ("Doble destello", "Dos destellos seguidos (como GAMING APP)", "view-dual-symbolic"),
+    "aleatorio":      ("Aleatorio", "Cambia de efecto al azar cada 10 segundos", "media-playlist-shuffle-symbolic"),
+    "apagado":        ("Apagado", "LED apagado", "system-shutdown-symbolic"),
+}
+GRUPOS = [
+    ("Automático", ["temperatura"]),
+    ("Efectos", ["fijo", "respirar", "parpadeo", "parpadeo-medio", "parpadeo-lento",
+                 "destello", "doble", "aleatorio"]),
+    ("", ["apagado"]),
+]
+
+
+def brillo(modo, t):
+    """Brillo 0..1 aproximado para la vista previa (el chip marca el ritmo real)."""
+    if modo == "fijo":
+        return 1.0
+    if modo == "apagado":
+        return 0.0
+    if modo == "respirar":
+        return 0.5 - 0.5 * math.cos(2 * math.pi * t / 3.0)
+    if modo.startswith("parpadeo"):
+        periodo = {"parpadeo": 0.5, "parpadeo-medio": 1.0, "parpadeo-lento": 2.0}[modo]
+        return 1.0 if (t % periodo) < periodo / 2 else 0.0
+    if modo == "destello":
+        return 1.0 if (t % 1.0) < 0.1 else 0.0
+    if modo == "doble":
+        f = t % 1.2
+        return 1.0 if f < 0.1 or 0.3 <= f < 0.4 else 0.0
+    return None   # temperatura / aleatorio: sin vista previa fija
+
+
+def buscar_sensor():
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        try:
+            with open(os.path.join(hw, "name")) as f:
+                if f.read().strip() not in ("zenpower", "k10temp"):
+                    continue
+        except OSError:
+            continue
+        for etiqueta in sorted(glob.glob(os.path.join(hw, "temp*_label"))):
+            with open(etiqueta) as f:
+                if f.read().strip() in ("Tdie", "Tctl"):
+                    return etiqueta.replace("_label", "_input")
+    return None
+
+
+def servicio_activo(nombre):
+    r = subprocess.run(["systemctl", "is-active", "--quiet", nombre], check=False)
+    return r.returncode == 0
+
+
+class Ventana(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="LED de la placa")
+        self.set_default_size(460, 720)
+        self.sensor = buscar_sensor()
+        self.modo = None
+        self.cambiando = False
+        self.botones = {}
+        self.t0 = time.monotonic()
+
+        vista = Adw.ToolbarView()
+        vista.add_top_bar(Adw.HeaderBar())
+        self.set_content(vista)
+
+        caja = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        vista.set_content(caja)
+
+        self.aviso = Adw.Banner(button_label="Reintentar")
+        self.aviso.connect("button-clicked", lambda *_: self.revisar_servicio())
+        caja.append(self.aviso)
+
+        self.toasts = Adw.ToastOverlay()
+        self.toasts.set_vexpand(True)
+        caja.append(self.toasts)
+
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.toasts.set_child(scroll)
+        clamp = Adw.Clamp(maximum_size=520, margin_top=12, margin_bottom=24,
+                          margin_start=12, margin_end=12)
+        scroll.set_child(clamp)
+        cuerpo = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        clamp.set_child(cuerpo)
+
+        # Cabecera: LED de muestra + modo actual + temperatura.
+        cab = Gtk.Box(spacing=16, halign=Gtk.Align.CENTER)
+        self.led = Gtk.DrawingArea(content_width=56, content_height=56)
+        self.led.set_draw_func(self.dibujar_led)
+        self.led.add_tick_callback(lambda *_: (self.led.queue_draw(), True)[1])
+        cab.append(self.led)
+        textos = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        self.titulo = Gtk.Label(xalign=0, css_classes=["title-2"])
+        self.temp = Gtk.Label(xalign=0, css_classes=["dim-label"])
+        textos.append(self.titulo)
+        textos.append(self.temp)
+        cab.append(textos)
+        cuerpo.append(cab)
+
+        datos = json.loads(subprocess.run([PLACA_LED, "--json"], capture_output=True,
+                                          text=True, check=True).stdout)
+        grupo_radio = None
+        for nombre_grupo, modos in GRUPOS:
+            g = Adw.PreferencesGroup(title=nombre_grupo)
+            for m in modos:
+                if m not in datos["modos"]:
+                    continue
+                titulo, sub, icono = PRESENTACION.get(m, (m, None, "emblem-system-symbolic"))
+                fila = Adw.ActionRow(title=titulo, subtitle=sub or datos["modos"][m].capitalize())
+                fila.add_prefix(Gtk.Image(icon_name=icono))
+                radio = Gtk.CheckButton(valign=Gtk.Align.CENTER)
+                if grupo_radio:
+                    radio.set_group(grupo_radio)
+                else:
+                    grupo_radio = radio
+                radio.connect("toggled", self.al_elegir, m)
+                fila.add_suffix(radio)
+                fila.set_activatable_widget(radio)
+                g.add(fila)
+                self.botones[m] = radio
+            cuerpo.append(g)
+
+        nota = Gtk.Label(
+            wrap=True, xalign=0, css_classes=["dim-label", "caption"],
+            label="El LED de esta placa es solo rojo: se elige el efecto, no el color. "
+                  "Esta ventana no toca el hardware ni interfiere con OpenRGB; "
+                  "el servicio placa-efectos aplica el modo.")
+        cuerpo.append(nota)
+
+        # Reflejar cambios hechos desde la terminal (placa-led) u otra ventana.
+        self.monitor = Gio.File.new_for_path(ARCHIVO_MODO).monitor_file(Gio.FileMonitorFlags.NONE)
+        self.monitor.connect("changed", lambda *_: self.leer_modo())
+
+        self.leer_modo()
+        self.actualizar_temp()
+        self.revisar_servicio()
+        GLib.timeout_add_seconds(2, self.actualizar_temp)
+        GLib.timeout_add_seconds(10, self.revisar_servicio)
+
+    # ------------------------------------------------------------ estado
+    def leer_modo(self):
+        try:
+            with open(ARCHIVO_MODO) as f:
+                modo = f.read(64).strip() or "temperatura"
+        except OSError:
+            modo = "temperatura"
+        if modo == self.modo:
+            return
+        self.modo = modo
+        self.t0 = time.monotonic()
+        self.titulo.set_label(PRESENTACION.get(modo, (modo,))[0])
+        if modo in self.botones and not self.botones[modo].get_active():
+            self.cambiando = True
+            self.botones[modo].set_active(True)
+            self.cambiando = False
+
+    def actualizar_temp(self):
+        if not self.sensor:
+            self.temp.set_label("Sin sensor de temperatura")
+            return True
+        try:
+            with open(self.sensor) as f:
+                t = int(f.read()) / 1000
+            self.temp.set_label(f"Procesador: {t:.0f} °C")
+        except OSError:
+            self.temp.set_label("No pude leer la temperatura")
+        return True
+
+    def revisar_servicio(self):
+        if servicio_activo("placa-efectos.service"):
+            self.aviso.set_revealed(False)
+        else:
+            self.aviso.set_title("El servicio placa-efectos no está activo: el LED no cambiará")
+            self.aviso.set_revealed(True)
+        return True
+
+    # ------------------------------------------------------------ acciones
+    def al_elegir(self, radio, modo):
+        if self.cambiando or not radio.get_active() or modo == self.modo:
+            return
+        r = subprocess.run([PLACA_LED, modo], capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            self.toasts.add_toast(Adw.Toast(title=r.stderr.strip() or "No se pudo cambiar el modo"))
+            anterior, self.modo = self.modo, None
+            self.cambiando = True
+            if anterior in self.botones:
+                self.botones[anterior].set_active(True)
+            self.cambiando = False
+            self.modo = anterior
+            return
+        self.leer_modo()
+
+    # ------------------------------------------------------------ dibujo
+    def dibujar_led(self, _area, cr, ancho, alto):
+        b = brillo(self.modo or "temperatura", time.monotonic() - self.t0)
+        cx, cy, r = ancho / 2, alto / 2, min(ancho, alto) / 2 - 4
+        if b is None:   # temperatura / aleatorio: rojo tenue con un aro
+            b = 0.55
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.set_source_rgba(0.25, 0.05, 0.05, 1)
+        cr.fill()
+        if b > 0:
+            cr.arc(cx, cy, r, 0, 2 * math.pi)
+            cr.set_source_rgba(1.0, 0.12, 0.1, b)
+            cr.fill()
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.set_source_rgba(0, 0, 0, 0.35)
+        cr.set_line_width(2)
+        cr.stroke()
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_activate(self):
+        ventana = self.props.active_window or Ventana(self)
+        ventana.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

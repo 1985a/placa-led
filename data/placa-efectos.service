@@ -1,0 +1,36 @@
+[Unit]
+Description=Efectos del LED integrado de la placa MSI
+Wants=openrgb.service
+After=openrgb.service
+# Si OpenRGB se reinicia (borra el efecto al detectar), reiniciar con él.
+PartOf=openrgb.service
+
+[Service]
+ExecStart=/usr/bin/placa-efectos
+Restart=on-failure
+RestartSec=5
+
+# Solo puede usar /dev/port con CAP_SYS_RAWIO; nada más.
+CapabilityBoundingSet=CAP_SYS_RAWIO
+AmbientCapabilities=CAP_SYS_RAWIO
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/port rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target openrgb.service

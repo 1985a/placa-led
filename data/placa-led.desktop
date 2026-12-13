@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LED de la placa
+Comment=Elegir el efecto del LED de la placa MSI
+Exec=placa-led-gui
+Icon=preferences-desktop-display-color
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupWMClass=xyz.planetzebes.PlacaLed
+Keywords=LED;RGB;MSI;placa;

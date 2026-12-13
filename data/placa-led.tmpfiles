@@ -1,0 +1,4 @@
+# Archivo de modo: lo escribe placa-led (usuarios del grupo users), lo lee placa-efectos.
+d /etc/placa-rgb       0755 root root  -
+f /etc/placa-rgb/modo  0664 root users - temperatura
+z /etc/placa-rgb/modo  0664 root users -

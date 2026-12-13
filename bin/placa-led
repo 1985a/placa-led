@@ -1,0 +1,61 @@
+#!/usr/bin/python3 -I
+"""placa-led: elige el efecto del LED integrado de la placa (sin root).
+
+  placa-led            muestra el modo actual y los disponibles
+  placa-led MODO       cambia el modo (el servicio placa-efectos lo aplica al instante)
+  placa-led --json     modo actual y modos disponibles en JSON (para la interfaz gráfica)
+"""
+import json
+import sys
+
+ARCHIVO = "/etc/placa-rgb/modo"
+MODOS = {
+    "temperatura":    "fijo / respirar / parpadeo según la temperatura del CPU",
+    "fijo":           "encendido fijo",
+    "respirar":       "respiración (hardware)",
+    "parpadeo":       "parpadeo rápido (hardware)",
+    "parpadeo-medio": "parpadeo medio (hardware)",
+    "parpadeo-lento": "parpadeo lento (hardware)",
+    "destello":       "un destello por segundo (Flashing de MSI)",
+    "doble":          "doble destello (DoubleFlashing de MSI)",
+    "aleatorio":      "cambia de efecto al azar cada 10 s (Random de MSI)",
+    "apagado":        "LED apagado",
+}
+
+
+def actual():
+    try:
+        with open(ARCHIVO) as f:
+            return f.read(64).strip() or "temperatura"
+    except FileNotFoundError:
+        return "temperatura"
+
+
+def main(args):
+    if not args or args[0] in ("-l", "--lista", "estado"):
+        a = actual()
+        for m, d in MODOS.items():
+            print(f"{'*' if m == a else ' '} {m:15} {d}")
+        return 0
+    if args[0] == "--json":
+        print(json.dumps({"actual": actual(), "modos": MODOS}, ensure_ascii=False))
+        return 0
+    if args[0] in ("-h", "--help", "ayuda"):
+        print(__doc__.strip())
+        return 0
+    modo = args[0].lower()
+    if modo not in MODOS:
+        print(f"modo desconocido: {modo}. Disponibles: {', '.join(MODOS)}", file=sys.stderr)
+        return 2
+    try:
+        with open(ARCHIVO, "w") as f:
+            f.write(modo + "\n")
+    except PermissionError:
+        print(f"sin permiso para escribir {ARCHIVO}", file=sys.stderr)
+        return 1
+    print(f"LED: {modo} — {MODOS[modo]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
